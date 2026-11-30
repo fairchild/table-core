@@ -180,8 +180,11 @@ export class ServerRowsStore<Row> {
   private chainChecked = 0;
   /** The exact count was asked for in this visit. */
   private countAsked = false;
-  /** Pages mode, no count: while finding the end of the list, the first page known to be empty. Ends with the view. */
-  private walk: { hi: number } | null = null;
+  /**
+   * Pages mode, no count: while finding the end of the list, the first page known to be empty. Ends with the view.
+   * `saved` when its last step followed a failed refresh: saved pages bound it, and are shown while fetched again.
+   */
+  private walk: { hi: number; saved: boolean } | null = null;
   /** The last current rows, shown as `'previous'` while another key loads. */
   private previous: { rows: readonly Row[]; total?: Total; at?: number } = { rows: EMPTY };
   private rowsMemo: { pages: Array<Page<Row>>; rows: readonly Row[] } = { pages: [], rows: EMPTY };
@@ -236,10 +239,18 @@ export class ServerRowsStore<Row> {
     this.pos = { ...this.pos, loaded: shown + 1 };
     this.sync();
   };
-  setPage = (page: number) => { this.walk = null; this.moveTo(page); };
-  private moveTo(page: number) {
-    if (page === this.pos.page || !Number.isFinite(page) || page < 0) return; // NaN would never equal itself: no loop
-    this.rememberCurrent();
+  setPage = (page: number) => {
+    if (!this.validMove(page)) { this.walk = null; return; }
+    this.rememberCurrent(); // while the walk still hides a page it is fetching again
+    this.walk = null;
+    this.moveTo(page, false);
+  };
+  private validMove(page: number) {
+    return page !== this.pos.page && Number.isFinite(page) && page >= 0; // NaN would never equal itself: no loop
+  }
+  private moveTo(page: number, remember = true) {
+    if (!this.validMove(page)) return;
+    if (remember) this.rememberCurrent();
     this.pos = { ...this.pos, page };
     this.newVisit();
     this.sync();
@@ -571,19 +582,27 @@ export class ServerRowsStore<Row> {
     }
     // No count to say where the list ends: find it by halving between the last page known to hold rows and the first
     // known to be empty, so a deep link far past the end costs a few requests.
-    if (empty && p > 0) this.walk = { hi: p };
+    if (empty && p > 0) this.walk = { hi: p, saved: false };
     else if (!(settled && this.walk && page.rows.length === this.cfg.pageSize && p + 1 < this.walk.hi)) {
       if (settled) this.walk = null;
       return false;
     }
+    // Each step asks again, so a walk that began offline trusts no stale page once a fetch has worked.
+    const saved = (this.walk!.saved = this.refreshFailed != null);
     const hi = this.walk!.hi;
     let lo = 0;
     // By key: a deep link leaves the array sparse and long.
+    // Only a fresh page bounds the walk: one past `staleAfter` may hold rows deleted since, and walking back through
+    // such pages one at a time would show each of them on the way. After a failed refresh, nothing fresher can be had,
+    // so the saved pages bound it. The page the walk just landed on is the newest copy there is, even when `staleAfter`
+    // is 0.
+    const trusted = (i: number) => saved || i === p || !this.stale(e.pages[i]!);
     for (const k of Object.keys(e.pages)) {
       const i = Number(k);
-      if ((e.pages[i]?.rows.length ?? 0) > 0 && i < hi && i > lo) lo = i;
+      if ((e.pages[i]?.rows.length ?? 0) > 0 && trusted(i) && i < hi && i > lo) lo = i;
     }
-    const target = e.pages[lo] && e.pages[lo]!.rows.length < this.cfg.pageSize ? lo : hi - lo <= 1 ? lo : Math.floor((lo + hi) / 2);
+    const short = e.pages[lo] && trusted(lo) && e.pages[lo]!.rows.length < this.cfg.pageSize;
+    const target = short ? lo : hi - lo <= 1 ? lo : Math.floor((lo + hi) / 2);
     this.moveTo(target);
     return true;
   }
@@ -606,6 +625,10 @@ export class ServerRowsStore<Row> {
     for (const p of this.wanted()) {
       const page = e?.pages[p];
       if (!page) break;
+      // A walk to the end passes through pages it is fetching again: their old copies may hold deleted rows, so they
+      // aren't shown, and the table reads as loading until the new copy arrives. Stopped, it fetches them on `start()`.
+      const refetching = this.stopped || this.inflight.has(`${this.key}#${p}`);
+      if (this.walk && !this.walk.saved && this.stale(page) && refetching) break;
       out.push(page);
     }
     return out;

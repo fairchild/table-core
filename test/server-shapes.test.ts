@@ -367,7 +367,19 @@ test('pages mode: a stale page being fetched again is not clamped by a count tha
   assert.deepEqual(t.snap().rows, rows(9, 3));
 });
 
-test('the walk back stops at a cached short page when no count bounds it', async () => {
+test('with staleAfter 0, the walk back still finds the end', async () => {
+  const t = setup({ mode: 'pages', fetchCount: undefined, pageSize: 10, staleAfter: 0 });
+  await t.serve(200);
+  for (let p = 1; p < 20; p++) { t.store.setPage(p); await t.serve(200); }
+  t.store.setPage(30);
+  await t.serve(25);
+  assert.equal(t.page().page, 2);
+  assert.deepEqual(t.snap().rows, rows(20, 5));
+});
+
+// #17: only a fresh page bounds the walk. A reload marks every held page for fetching again, so the cached short page
+// no longer ends it outright: the walk finds it in a few requests instead.
+test('the walk back after a reload finds the short last page in a few requests when no count bounds it', async () => {
   const t = setup({ mode: 'pages', fetchCount: undefined, pageSize: 10 });
   await t.serve(35);
   for (const p of [1, 2, 3]) { t.store.setPage(p); await t.serve(35); }
@@ -380,7 +392,92 @@ test('the walk back stops at a cached short page when no count bounds it', async
   await t.serve(35);
   assert.equal(t.page().page, 3);
   assert.deepEqual(t.snap().rows, rows(30, 5));
-  assert.equal(t.reqs.length - before, 2, 'page 3 is cached and short: nothing between was asked for');
+  assert.ok(t.reqs.length - before <= 6, `${t.reqs.length - before} requests to find the end`);
+});
+
+test('with no count, the walk back past a deep link skips stale cached pages, so deleted rows never show (#17)', async () => {
+  const t = setup({ mode: 'pages', fetchCount: undefined, pageSize: 10 });
+  await t.serve(200);
+  for (let p = 1; p < 20; p++) { t.store.setPage(p); await t.serve(200); }
+  t.tick(500);                              // every held page is now stale
+  const shown: number[] = [];
+  // Rows offered as this page's: while the walk fetches a page again, the table reads as loading.
+  const stop = t.store.subscribe(() => { if (t.snap().state.rows === 'current') for (const r of t.snap().rows) shown.push(r.id); });
+  const before = t.reqs.length;
+  t.store.setPage(30);                      // the server now holds 25 rows
+  await t.serve(25);
+  stop();
+  assert.equal(t.page().page, 2);
+  assert.deepEqual(t.snap().rows, rows(20, 5));
+  assert.equal(shown.filter((id) => id >= 25).length, 0, 'a stale page of deleted rows showed on the way');
+  assert.ok(t.reqs.length - before <= 6, `${t.reqs.length - before} requests to find the end`);
+});
+
+test('a page chosen while the walk back fetches a stale page again does not keep its old rows as previous (#17)', async () => {
+  const t = setup({ mode: 'pages', fetchCount: undefined, pageSize: 10 });
+  await t.serve(200);
+  for (let p = 1; p < 20; p++) { t.store.setPage(p); await t.serve(200); }
+  t.tick(500);
+  t.store.setPage(30);                      // the server now holds 25 rows
+  await t.answer({ rows: [] });             // the walk moves on to fetch a stale page again
+  assert.equal(t.snap().state.rows, 'none');
+  const shown: number[] = [];
+  const stop = t.store.subscribe(() => { for (const r of t.snap().rows) shown.push(r.id); });
+  t.store.setPage(22);                      // not held: the last rows stay on screen as previous while it loads
+  await t.serve(25);
+  stop();
+  assert.equal(t.page().page, 2);
+  assert.equal(shown.filter((id) => id >= 25).length, 0, 'deleted rows showed as previous');
+});
+
+test('a walk back that began after a failed refresh shows no deleted rows once fetches work again (#17)', async () => {
+  const t = setup({ mode: 'pages', fetchCount: undefined, pageSize: 10 });
+  await t.serve(200);
+  for (let p = 1; p < 20; p++) { t.store.setPage(p); await t.serve(200); }
+  t.store.setPage(30);
+  await t.serve(200);                       // page 30 is held empty; the walk ends on page 19
+  assert.equal(t.page().page, 19);
+  t.tick(500);
+  t.store.setPage(30);
+  t.open()[0].reject(new Error('Offline')); await flush();
+  const shown: number[] = [];
+  const stop = t.store.subscribe(() => { if (t.snap().state.rows === 'current') for (const r of t.snap().rows) shown.push(r.id); });
+  await t.serve(25);                        // back online: the server now holds 25 rows
+  stop();
+  assert.equal(t.page().page, 2);
+  assert.deepEqual(t.snap().rows, rows(20, 5));
+  assert.equal(shown.filter((id) => id >= 25).length, 0, 'a stale page of deleted rows showed on the way');
+});
+
+test('stopping during the walk back does not show the stale page it was fetching again (#17)', async () => {
+  const t = setup({ mode: 'pages', fetchCount: undefined, pageSize: 10 });
+  await t.serve(200);
+  for (let p = 1; p < 20; p++) { t.store.setPage(p); await t.serve(200); }
+  t.tick(500);
+  t.store.setPage(30);
+  await t.answer({ rows: [] });             // the walk moves on to fetch page 15 again
+  t.store.stop();
+  assert.equal(t.snap().rows.length, 0, `rows ${t.snap().rows[0]?.id}… showed after stop()`);
+  t.store.start();
+  await t.serve(25);
+  assert.equal(t.page().page, 2);
+  assert.deepEqual(t.snap().rows, rows(20, 5));
+});
+
+test('a reload during the walk back does not end it (#17)', async () => {
+  const t = setup({ mode: 'pages', fetchCount: undefined, pageSize: 10 });
+  await t.serve(45);
+  t.store.setPage(99);
+  for (let g = 0; g < 20 && !(t.page().page === 3 && t.open().length); g++) {
+    const r = t.open()[0];
+    r.resolve({ rows: rows(r.req.offset, Math.max(0, Math.min(r.req.limit, 45 - r.req.offset))) });
+    await flush();
+  }
+  assert.equal(t.page().page, 3, 'the walk passes page 3');
+  t.store.reload();
+  await t.serve(45);
+  assert.equal(t.page().page, 4);
+  assert.deepEqual(t.snap().rows, rows(40, 5));
 });
 
 test('a count still owed after a failed one is asked for on the next visit, even when rows dropped the count meanwhile', async () => {
