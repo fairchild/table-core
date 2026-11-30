@@ -14,6 +14,13 @@ Versions follow [semver](https://semver.org). Until 1.0, a minor version (0.2.0)
 - The page cache is bounded. It kept every view until the mode changed; now it keeps the 20 shown most recently, and a
   view past that is fetched again when it comes back. `maxViews: Infinity` keeps them all, as before.
 
+### Fixed
+
+- **With no count, the walk back to the end of the list shows no rows deleted since they were fetched**: after a deep
+  link past the end, the walk counts only pages fetched within `staleAfter` as rows that exist, and shows no stale page
+  it passes through, as current or previous, until its new copy arrives. Across 20 stale pages it finds the end in 6
+  requests rather than one page at a time. After a failed refresh, saved pages still bound it.
+
 ## 0.1.0
 
 First release.
