@@ -3,7 +3,7 @@
 Versions follow [semver](https://semver.org). Until 1.0, a minor version (0.2.0) may break the API; a patch version
 (0.1.1) does not. Every breaking change is listed under **Breaking**, with what to change.
 
-## Unreleased
+## 0.2.0
 
 ### Added
 

@@ -1,6 +1,6 @@
 {
   "name": "@fairchild/table-core",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Framework-free server-backed table rows: table types, selection algebra and a server row model with caching, cancellation and cursor chains.",
   "license": "MIT",
   "type": "module",
